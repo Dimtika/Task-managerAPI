@@ -1,10 +1,29 @@
 from contextlib import asynccontextmanager
 from typing import Annotated
-from fastapi import FastAPI, Cookie, Response, Form, HTTPException, status
+from fastapi import FastAPI, Depends, Cookie, Response, Form, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm, SecurityScopes
 from sqlmodel import Field, DateTime, Column, Session, SQLModel, create_engine, select
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, UTC
+from jwt.exceptions import InvalidTokenError
+from pydantic import ValidationError
 import bcrypt
 import jwt
+
+SECRET_KEY = 'ffc5f986201d0716ad8d83d36b094b8d502d35b182da7bbbc804d504f9f7f614'
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 30
+
+oauth2_scheme = OAuth2PasswordBearer(
+    tokenUrl="/login",
+    scopes={"me": "Read information about the current user.", "items": "Read items."},
+)
+
+class Token(SQLModel):
+    access_token: str
+    token_type: str
+
+class TokenData(SQLModel):
+    username: str | None = None
 
 class User(SQLModel, table=True):
     id: int | None = Field(default=None,primary_key=True)
@@ -30,6 +49,82 @@ engine = create_engine("mysql://task:task@db/task", echo=True)
 
 jwt_key = '8QEWgTjyiO8KN1L9.YkzRl6wM0;&gHTBO`cdyz!0a!Q>Gl6!hxI$7f@vzVM'
 
+def verify_password(plain_password, hashed_password):
+    return bcrypt.checkpw(plain_password.encode('utf-8'), hashed_password.encode('utf-8'))
+
+def get_password_hash(password):
+    password_bytes = password.encode('utf-8')
+    hashed_bytes = bcrypt.hashpw(password_bytes, bcrypt.gensalt())
+    return hashed_bytes.decode('utf-8')
+    
+
+def authenticate_user(username: str, password: str):
+    with Session(engine) as session:
+        user = session.exec(select(User).where(User.username == username)).first()
+    
+    if user is None:
+        bcrypt.hashpw(password.encode(), bcrypt.gensalt())
+        return False
+    
+    if not verify_password(password, user.password):
+        return False
+    
+    return user
+
+def create_access_token(data: dict, expires_delta: timedelta | None = None):
+    clear_data = data.copy()
+    
+    if expires_delta:
+        expire = datetime.now(UTC) + expires_delta
+    
+    else:
+        expire = datetime.now(UTC) + timedelta(minutes=15)
+    
+    clear_data.update({"exp": expire})
+    encoded_data_jwt = jwt.encode(clear_data, SECRET_KEY, algorithm=ALGORITHM)
+    
+    return encoded_data_jwt
+
+async def get_current_user(security_scopes: SecurityScopes, token: Annotated[str, Depends(oauth2_scheme)]):
+    if security_scopes.scopes:
+        authenticate_value = f'Bearer scope="{security_scopes.scope_str}"'
+    else:
+        authenticate_value = "Bearer"
+    
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": authenticate_value},
+    )
+    
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        username = payload.get("sub")
+        if username is None:
+            raise credentials_exception
+        scope: str = payload.get("scope", "")
+        token_scopes = scope.split() if scope else []
+        token_data = TokenData(scopes=token_scopes, username=username)
+    
+    except (InvalidTokenError, ValidationError):
+        raise credentials_exception
+    
+    with Session(engine) as session:
+            user = session.exec(select(User).where(User.username == username)).first()
+    
+    if user is None:
+        raise credentials_exception
+    for scope in security_scopes.scopes:
+        if scope not in token_data.scopes:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Not enough permissions",
+                headers={"WWW-Authenticate": authenticate_value},
+            )
+    return user
+
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     SQLModel.metadata.create_all(engine)
@@ -38,40 +133,29 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 @app.get('/')
-async def read_root(token: Annotated[str | None, Cookie()] = None):
-    try:
-        id = jwt.decode(token,jwt_key, algorithms=['HS256'])
-
-    except jwt.ExpiredSignatureError:
-        id = 'Expired'
+async def read_root(current_user: Annotated[User, Depends(get_current_user)]) -> User:
+    return current_user
     
-    return {'user_id': id}
-
 @app.post('/login')
-async def log_user(username: Annotated[str, Form()], password: Annotated[str, Form()], response: Response):
-    with Session(engine) as session:
-        user = session.exec(select(User).where(User.username == username)).first()
-
-        if user is None:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail='Неверное имя пользователя или пароль'
-            )
-
-        password_bytes = password.encode('utf-8')
-        hashed_bytes = user.password.encode('utf-8') 
+async def log_user(form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
+) -> Token:
+        user = authenticate_user(form_data.username, form_data.password)
         
-        if not bcrypt.checkpw(password_bytes, hashed_bytes):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Неверное имя пользователя или пароль"
+        if not user:
+            raise HTTPException(status_code=400, detail="Incorrect username or password")
+
+        scope_str = form_data.scopes
+
+        if isinstance(scope_str, list):
+            scope_str = " ".join(scope_str)
+
+        access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+        access_token = create_access_token(
+            data={"sub": user.username, "scope": form_data.scopes or ''},
+            expires_delta=access_token_expires,
             )
-
-        now = datetime.now(timezone.utc)
-
-        response.set_cookie('token',jwt.encode({"user_id": user.id, "exp": now + timedelta(minutes=30)}, jwt_key, algorithm='HS256'))
+        return Token(access_token=access_token, token_type="bearer")
         
-        return 'You are logged in'
         
 @app.post('/register', status_code=status.HTTP_201_CREATED)
 async def reg_user(username: Annotated[str, Form()], password: Annotated[str, Form()]):
@@ -85,14 +169,8 @@ async def reg_user(username: Annotated[str, Form()], password: Annotated[str, Fo
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Пользователь с таким именем уже зарегистрирован"
             )
-
-        password_bytes = password.encode('utf-8')
-        salt = bcrypt.gensalt()
-        hashed_pwd_bytes = bcrypt.hashpw(password_bytes, salt)
-        
-        hashed_pwd_str = hashed_pwd_bytes.decode('utf-8')
-        
-        new_user = User(username=username, password=hashed_pwd_str)
+       
+        new_user = User(username=username, password=get_password_hash(password))
         
         session.add(new_user)
         session.commit()
